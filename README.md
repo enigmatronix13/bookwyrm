@@ -1,10 +1,10 @@
-# Bookwyrm
+# bookwyrm
 
 <p align="center">
   <img src="logo.png" alt="Bookwyrm, a small dragon reading a book" width="300">
 </p>
 
-Bookwyrm helps you keep a local book collection and look for legitimate digital editions. Give it a reading list, compare records from public catalogues, and save an eligible file when you choose. It does not get around paywalls, lending limits, DRM, or sign-in requirements.
+bookwyrm helps you keep a local book collection and look for legitimate digital editions. Give it a reading list, compare records from public catalogues, and save an eligible file when you choose. It does not get around paywalls, lending limits, DRM, or sign-in requirements.
 
 ## Install
 
