@@ -1,9 +1,11 @@
-"""Command line for ingestion, discovery, approved acquisition, and library management."""
+"""The Bookwyrm batch downloader command line."""
 
 from __future__ import annotations
 
 import asyncio
-import csv
+import hashlib
+import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
@@ -11,321 +13,238 @@ import httpx
 import typer
 from lxml import etree
 from rich.console import Console
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
 from .config import Settings
 from .database import Library
-from .downloads import DownloadError, DownloadManager, validate_file
+from .downloads import DownloadError, validate_file
 from .ingest import parse_file
-from .matching import rank
-from .metadata import extract_metadata
-from .models import BookInput, EditionCandidate
-from .sources import Source, SourceRegistry
+from .matching import Match
+from .models import BookInput
+from .sources import SourceRegistry
+from .workflow import BatchRunner, RunResult, write_report
 
-app = typer.Typer(no_args_is_help=True, help="Discover and manage a lawful digital book library.")
-sources_app = typer.Typer(no_args_is_help=True, help="Inspect configured catalogue adapters.")
-config_app = typer.Typer(no_args_is_help=True, help="Inspect Bookwyrm configuration.")
-metadata_app = typer.Typer(no_args_is_help=True, help="Inspect and extract bibliographic metadata.")
+app = typer.Typer(
+    no_args_is_help=True,
+    help="Find and download eligible digital editions from a book list.",
+)
+sources_app = typer.Typer(no_args_is_help=True, help="Check catalogue source connectivity.")
+config_app = typer.Typer(no_args_is_help=True, help="Show batch downloader settings.")
 app.add_typer(sources_app, name="sources")
 app.add_typer(config_app, name="config")
-app.add_typer(metadata_app, name="metadata")
 console = Console()
 
 
-def _library() -> Library:
-    return Library(Settings.load().database)
-
-
 @app.command()
-def add(file: Path) -> None:
-    """Import titles from CSV, JSON, or plain text into the local library."""
-    if not file.is_file():
-        raise typer.BadParameter(f"Input file does not exist: {file}")
-    library = _library()
-    added = skipped = 0
-    for item in parse_file(file):
-        _, created = library.add(item)
-        added += int(created)
-        skipped += int(not created)
-    console.print(f"Added [green]{added}[/green]; skipped duplicates: {skipped}.")
-
-
-@app.command()
-def search(query: str) -> None:
-    """Search the local collection by title, author, or ISBN."""
-    table = Table("ID", "Title", "Author", "ISBN", "Editions")
-    library = _library()
-    for book in library.search(query):
-        table.add_row(
-            book.id,
-            book.title,
-            book.author or "",
-            book.isbn or "",
-            str(len(library.editions(book.id))),
-        )
-    console.print(table)
-
-
-@app.command("library")
-def library_list() -> None:
-    """List books and matched edition counts."""
-    table = Table("ID", "Title", "Author", "ISBN", "Editions")
-    library = _library()
-    for book in library.list():
-        table.add_row(
-            book.id,
-            book.title,
-            book.author or "",
-            book.isbn or "",
-            str(len(library.editions(book.id))),
-        )
-    console.print(table)
-
-
-@app.command()
-def discover(title: str, author: str | None = None, isbn: str | None = None) -> None:
-    """Search enabled public catalogues, rank editions, and persist provenance."""
-    request = BookInput(title=title, author=author, isbn=isbn)
-    settings = Settings.load()
-    library = _library()
-    book, _ = library.add(request)
-    registry = SourceRegistry(request_timeout=settings.request_timeout)
-    enabled = [source for source in registry.all() if source.name in settings.enabled_sources]
-
-    async def run() -> None:
-        async def search_one(
-            source: Source,
-        ) -> tuple[Source, list[EditionCandidate], str | None]:
-            try:
-                return source, await source.search(request), None
-            except (httpx.HTTPError, etree.XMLSyntaxError, ValueError) as exc:
-                return source, [], str(exc)
-
-        results = await asyncio.gather(*(search_one(source) for source in enabled))
-        candidates = []
-        failures = 0
-        for source, found, error in results:
-            if error:
-                failures += 1
-                console.print(f"[yellow]{source.name} unavailable:[/yellow] {error}")
-            candidates.extend(found)
-        if failures == len(enabled) and not candidates:
-            raise typer.Exit(code=1)
-        ranked = rank(request, candidates)
-        # Close candidates receive an ambiguous label; users must select the precise record.
-        top_score = ranked[0].score if ranked else 0
-        table = Table(
-            "Edition ID", "Score", "Confidence", "Title", "Authors", "Source", "Access", "Formats"
-        )
-        for match in ranked:
-            confidence = (
-                "ambiguous" if top_score - match.score < 5 and len(ranked) > 1 else match.confidence
-            )
-            edition = library.save_candidate(
-                book.id, match.candidate, match.score, confidence, list(match.reasons)
-            )
-            table.add_row(
-                edition.id,
-                str(match.score),
-                confidence,
-                match.candidate.title,
-                ", ".join(match.candidate.authors),
-                match.candidate.source,
-                match.candidate.access.value,
-                ", ".join(match.candidate.formats),
-            )
-        console.print(f"Book ID: {book.id}")
-        console.print(table)
-        console.print("Review source access terms. No files are downloaded by discovery.")
-
-    asyncio.run(run())
-
-
-@app.command()
-def download(
-    edition_id: str,
-    fmt: Annotated[str, typer.Option("--format", help="Permitted format, such as epub or pdf")],
-    approve: Annotated[
-        bool, typer.Option("--approve", help="Confirm this eligible acquisition")
-    ] = False,
+def run(
+    file: Annotated[Path, typer.Argument(help="A plain text or CSV book list")],
+    output: Annotated[
+        Path | None, typer.Option("--output", help="Output directory override")
+    ] = None,
+    fmt: Annotated[
+        str | None, typer.Option("--format", help="Preferred format: epub or pdf")
+    ] = None,
+    approval: Annotated[
+        str | None,
+        typer.Option("--approval", help="Ambiguous match handling: interactive or skip"),
+    ] = None,
+    resume: Annotated[
+        bool, typer.Option("--resume/--fresh", help="Reuse valid prior downloads")
+    ] = True,
 ) -> None:
-    """Acquire an eligible catalogue file after explicit user approval."""
-    settings = Settings.load()
-    library = _library()
-    edition = library.get_edition(edition_id)
-    if edition is None:
-        raise typer.BadParameter(f"Unknown edition ID: {edition_id}")
+    """Search a list, download eligible matches, and write report.csv."""
+    if not file.is_file():
+        raise typer.BadParameter(f"Book list does not exist: {file}")
     try:
-        acquisition = asyncio.run(
-            DownloadManager(
-                library,
-                settings.library,
-                settings.max_download_bytes,
-                settings.retry_count,
-                settings.allowed_download_hosts,
-            ).acquire(edition, fmt, approve)
+        books = list(parse_file(file))
+    except ValueError as exc:
+        console.print(f"[red]Could not read book list:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+    if not books:
+        console.print("Book list is empty.")
+        raise typer.Exit(code=2)
+
+    settings = Settings.load()
+    if fmt:
+        normalized_format = fmt.casefold().lstrip(".")
+        if normalized_format not in {"epub", "pdf"}:
+            raise typer.BadParameter("--format must be epub or pdf")
+        settings = replace(settings, preferred_formats=(normalized_format,))
+    if output:
+        settings = replace(settings, output_directory=output.expanduser())
+    if approval:
+        approval = approval.casefold()
+        if approval not in {"interactive", "skip"}:
+            raise typer.BadParameter("--approval must be interactive or skip")
+        settings = replace(settings, approval_mode=approval)
+
+    library = Library(settings.database)
+    runner = BatchRunner(library, settings)
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task("Starting Bookwyrm", total=len(books))
+
+        def on_status(title: str, status: str, done: bool) -> None:
+            progress.update(task_id, description=f"{title}: {status}")
+            if done:
+                progress.advance(task_id)
+
+        choose_match = _interactive_match if settings.approval_mode == "interactive" else None
+        results = asyncio.run(
+            runner.run(books, choose_match=choose_match, resume=resume, on_status=on_status)
         )
-    except (DownloadError, httpx.HTTPError) as exc:
-        console.print(f"[red]Acquisition failed:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
-    console.print(f"Saved and validated {acquisition.path} ({acquisition.size_bytes} bytes)")
+
+    report_path = settings.output_directory / "report.csv"
+    write_report(report_path, results)
+    _print_summary(results, report_path)
+    unsuccessful = {"failed", "sources_failed", "no_match", "not_eligible", "approval_required"}
+    if any(result.status in unsuccessful for result in results):
+        raise typer.Exit(code=1)
+
+
+def _interactive_match(book: BookInput, matches: list[Match]) -> Match | None:
+    if not sys.stdin.isatty():
+        return None
+    console.print(f"[bold]Choose an edition for {book.title}[/bold]")
+    table = Table("#", "Score", "Title", "Authors", "Source", "Access", "Formats", "Record")
+    for index, match in enumerate(matches, start=1):
+        candidate = match.candidate
+        table.add_row(
+            str(index),
+            str(match.score),
+            candidate.title,
+            ", ".join(candidate.authors),
+            candidate.source,
+            candidate.access.value,
+            ", ".join(candidate.formats),
+            candidate.url or "",
+        )
+    console.print(table)
+    try:
+        choice = int(typer.prompt("Choose a number (0 skips this book)", default="0"))
+    except (ValueError, typer.Abort):
+        return None
+    return matches[choice - 1] if 1 <= choice <= len(matches) else None
+
+
+def _print_summary(results: list[RunResult], report_path: Path) -> None:
+    table = Table("Book", "Status", "Source", "Format", "Speed", "Details")
+    for result in results:
+        speed = f"{result.speed_bps / (1024 * 1024):.2f} MiB/s" if result.speed_bps else ""
+        detail = result.path or result.reason
+        table.add_row(result.title, result.status, result.source, result.format, speed, detail)
+    console.print(table)
+    counts: dict[str, int] = {}
+    for result in results:
+        counts[result.status] = counts.get(result.status, 0) + 1
+    console.print(
+        "Summary: " + ", ".join(f"{status}={count}" for status, count in sorted(counts.items()))
+    )
+    console.print(f"Report: {report_path}")
 
 
 @app.command()
 def status() -> None:
-    """Show acquisition history and whether stored files remain present."""
-    table = Table("Acquisition", "Format", "Bytes", "File status", "Path")
-    for item in _library().acquisitions():
+    """Show recent per-book run states, including items that can be resumed."""
+    table = Table("Book", "Author", "Status", "Attempts", "Reason", "File")
+    for item in Library(Settings.load().database).run_items():
         table.add_row(
-            item.id,
-            item.format,
-            str(item.size_bytes),
-            "present" if Path(item.path).is_file() else "missing",
-            item.path,
+            item.title,
+            item.author or "",
+            item.status,
+            str(item.attempts),
+            item.reason or "",
+            item.path or "",
         )
     console.print(table)
 
 
 @app.command()
 def verify() -> None:
-    """Recheck stored file integrity and report missing or corrupt acquisitions."""
-    library = _library()
+    """Recheck output files against saved checksums and EPUB/PDF structure."""
+    library = Library(Settings.load().database)
     failed = 0
-    table = Table("Acquisition", "Result", "Path")
-    for item in library.acquisitions():
-        path = Path(item.path)
+    table = Table("File", "Result", "Path")
+    for record in library.acquisitions():
+        path = Path(record.path)
         try:
             if not path.is_file():
                 raise DownloadError("file is missing")
-            import hashlib
-
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            if digest != item.sha256:
+            hasher = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+            if hasher.hexdigest() != record.sha256:
                 raise DownloadError("SHA-256 changed")
-            validate_file(path, item.format)
-            outcome = "valid"
+            validate_file(path, record.format)
+            result = "valid"
         except (DownloadError, OSError) as exc:
             failed += 1
-            outcome = f"invalid: {exc}"
-        table.add_row(item.id, outcome, str(path))
+            result = str(exc)
+        table.add_row(record.format, result, str(path))
     console.print(table)
     if failed:
         raise typer.Exit(code=1)
 
 
-@app.command()
-def export(output: Annotated[Path, typer.Argument(help="CSV output path")]) -> None:
-    """Export the local collection to CSV."""
-    with output.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["id", "title", "author", "isbn", "language", "publication_year"])
-        for book in _library().list():
-            writer.writerow([book.id, book.title, book.author, book.isbn, book.language, book.year])
-    console.print(f"Exported library to {output}")
-
-
-@app.command()
-def stats() -> None:
-    """Show basic collection and storage statistics."""
-    library = _library()
-    books = library.list()
-    acquisitions = library.acquisitions()
-    total_bytes = sum(item.size_bytes for item in acquisitions)
-    console.print(
-        f"Books: {len(books)} | Acquisitions: {len(acquisitions)} | Stored bytes: {total_bytes}"
-    )
-
-
 @sources_app.command("list")
 def sources_list() -> None:
-    """List available read-only source adapters."""
-    table = Table("Source", "Enabled")
-    enabled = set(Settings.load().enabled_sources)
-    for source in SourceRegistry(request_timeout=Settings.load().request_timeout).all():
-        table.add_row(source.name, "yes" if source.name in enabled else "no")
+    """List configured adapters; this does not imply live availability."""
+    settings = Settings.load()
+    table = Table("Source", "Enabled", "Live check")
+    for source in SourceRegistry(request_timeout=settings.request_timeout).all():
+        table.add_row(
+            source.name, "yes" if source.name in settings.enabled_sources else "no", "not checked"
+        )
     console.print(table)
 
 
 @sources_app.command("check")
 def sources_check() -> None:
-    """Make a bounded public-catalogue connectivity request to each enabled source."""
+    """Make a live catalogue search request and report observed results or errors."""
+    settings = Settings.load()
     request = BookInput(title="Pride and Prejudice", author="Jane Austen")
 
-    async def run() -> int:
-        failed = 0
-        for source in SourceRegistry(request_timeout=Settings.load().request_timeout).all():
-            if source.name not in Settings.load().enabled_sources:
+    async def check() -> list[tuple[str, str]]:
+        results = []
+        for source in SourceRegistry(request_timeout=settings.request_timeout).all():
+            if source.name not in settings.enabled_sources:
                 continue
             try:
-                results = await source.search(request)
-                console.print(f"[green]{source.name}[/green]: reachable ({len(results)} results)")
+                found = await source.search(request)
+                results.append((source.name, f"responded ({len(found)} catalogue records)"))
             except (httpx.HTTPError, etree.XMLSyntaxError, ValueError) as exc:
-                failed += 1
-                console.print(f"[red]{source.name}[/red]: {exc}")
-        return failed
+                results.append((source.name, f"failed: {exc}"))
+        return results
 
-    if asyncio.run(run()):
+    failed = False
+    table = Table("Source", "Observed result")
+    for source, result in asyncio.run(check()):
+        table.add_row(source, result)
+        failed |= result.startswith("failed:")
+    console.print(table)
+    if failed:
         raise typer.Exit(code=1)
-
-
-@metadata_app.command("show")
-def metadata_show(book_id: str) -> None:
-    """Show stored metadata observations and their providers."""
-    observations = _library().metadata_for(book_id)
-    if not observations:
-        raise typer.BadParameter("No metadata observations for this book ID")
-    for item in observations:
-        console.print(f"[bold]{item.source}[/bold] {item.observed_at.isoformat()}")
-        console.print_json(data=item.payload)
-
-
-@metadata_app.command("extract")
-def metadata_extract(acquisition_id: str) -> None:
-    """Extract local EPUB/PDF metadata and fill only blank user fields."""
-    library = _library()
-    acquisition = library.get_acquisition(acquisition_id)
-    if acquisition is None:
-        raise typer.BadParameter(f"Unknown acquisition ID: {acquisition_id}")
-    path = Path(acquisition.path)
-    if not path.is_file():
-        raise typer.BadParameter("Acquired file is missing")
-    try:
-        validate_file(path, acquisition.format)
-    except DownloadError as exc:
-        raise typer.BadParameter(f"Acquired file failed validation: {exc}") from exc
-    extracted = extract_metadata(path, acquisition.format)
-    edition = library.get_edition(acquisition.edition_id)
-    if edition is None:
-        raise typer.BadParameter("Acquisition refers to a missing edition")
-    library.apply_extracted_metadata(
-        edition.book_id,
-        extracted.source,
-        {
-            "title": extracted.title,
-            "authors": list(extracted.authors),
-            "author": extracted.authors[0] if extracted.authors else None,
-            "identifiers": list(extracted.identifiers),
-            "publisher": extracted.publisher,
-            "language": extracted.language,
-            "description": extracted.description,
-            "subjects": list(extracted.subjects),
-        },
-    )
-    console.print(f"Extracted metadata from {path}; original user metadata was preserved.")
 
 
 @config_app.command("show")
 def config_show() -> None:
-    """Display effective non-secret settings."""
+    """Show the small set of effective run settings."""
     settings = Settings.load()
     console.print(
-        f"Database: {settings.database}\nLibrary: {settings.library}\n"
-        f"Timeout: {settings.request_timeout}s\nRetries: {settings.retry_count}\n"
-        f"Max download bytes: {settings.max_download_bytes}\n"
-        f"Allowed download hosts: {', '.join(settings.allowed_download_hosts)}\n"
+        f"Output directory: {settings.output_directory}\n"
         f"Preferred formats: {', '.join(settings.preferred_formats)}\n"
-        f"Enabled sources: {', '.join(settings.enabled_sources)}\n"
-        f"Automatic match threshold: {settings.auto_match_threshold}"
+        f"Approval mode: {settings.approval_mode}\n"
+        f"Download concurrency: {settings.download_concurrency}\n"
+        f"Retry count: {settings.retry_count}\n"
+        f"Database: {settings.database}"
     )
 
 

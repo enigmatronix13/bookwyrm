@@ -19,21 +19,17 @@ class AccessStatus(StrEnum):
 
 
 class BookInput(BaseModel):
-    """A user's requested work, preserving the supplied title."""
+    """A requested title with just enough identifiers to search catalogues."""
 
     model_config = ConfigDict(str_strip_whitespace=True)
     title: str = Field(min_length=1, max_length=1000)
     author: str | None = Field(default=None, max_length=500)
     isbn: str | None = Field(default=None, max_length=20)
-    language: str | None = Field(default=None, max_length=35)
-    preferred_format: str | None = Field(default=None, max_length=20)
-    publication_year: int | None = Field(default=None, ge=1, le=2200)
-    publisher: str | None = Field(default=None, max_length=500)
-    edition: str | None = Field(default=None, max_length=300)
-    series: str | None = Field(default=None, max_length=500)
-    description: str | None = None
-    subjects: tuple[str, ...] = ()
-    notes: str | None = None
+
+    @field_validator("author")
+    @classmethod
+    def empty_author_is_missing(cls, value: str | None) -> str | None:
+        return value or None
 
     @field_validator("isbn")
     @classmethod

@@ -1,10 +1,12 @@
 # Troubleshooting
 
-- **Invalid input row:** use a nonempty title and a valid ISBN-10/13 checksum. The error includes a CSV line or JSON item number.
-- **No discovery results:** providers may rate limit, block egress, or return no records. Run `bookwyrm sources check`; discovery saves any successful providers and exits nonzero only if every enabled provider fails.
-- **HTTP 403:** the hostname is not allowed by the environment's restricted egress policy or the provider refused the request. Add only the required provider host in environment settings, then save/publish that configuration before retrying.
-- **Acquisition is refused:** check the stored edition's access and license fields. Unknown, commercial, and lending results are intentionally ineligible. `--approve` does not override missing rights or a disallowed host.
-- **Invalid file or size:** corrupt, encrypted, empty, or oversized files are rejected and partial temporary files are removed. Check provider format/terms and retry a different explicitly listed format.
-- **Duplicate acquisition:** identical SHA-256 content is recognized and not stored twice.
-- **Missing file:** `bookwyrm verify` reports it. Keep a backup before moving library files; the database stores absolute paths.
-- **Database write error:** check directory permissions and `BOOKWYRM_DATABASE`. Existing schema upgrades are not migrated automatically; back up before trying a newer schema.
+- **Input file rejected:** use `.txt` or `.csv`. A CSV needs a `title` header. Text files use blank-delimited title/author pairs or `Title, Author` lines.
+- **`no_match`:** enabled catalogues returned no matching records. Check the spelling, author, and source connectivity.
+- **`sources_failed`:** every enabled source failed for that book. Try `bookwyrm sources check` and inspect the network or provider response.
+- **`not_eligible`:** the catalogue did not provide a supported EPUB/PDF with clear public-domain or open-access status and a license statement. Bookwyrm records the reason and does not download it.
+- **`approval_required`:** an eligible result needs a choice. Run from a terminal with `approval_mode = "interactive"`, or review the report and rerun with the desired setup.
+- **`failed`:** inspect the report reason. Bookwyrm removes incomplete temporary files. Run the same `bookwyrm run FILE` command again to retry failed items; valid prior downloads are skipped.
+- **Host rejected:** the direct file host is not in `allowed_download_hosts`. Add it only after confirming the source's link and rights, and only if you trust that host.
+- **File verification failed:** the downloaded content was empty, over the size limit, encrypted, corrupt, or not a valid EPUB/PDF. Bookwyrm does not keep the partial file.
+- **Duplicate:** a file with the same SHA-256 is already stored. Bookwyrm reuses the saved file rather than storing another copy.
+- **Database path error:** check directory permissions and `BOOKWYRM_DATABASE`. The database keeps absolute paths for acquired files, so moving files requires updating the configured output or restoring the files in place.

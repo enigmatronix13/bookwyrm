@@ -1,96 +1,111 @@
 # Bookwyrm
 
-<p align="center">
-  <img src="logo.png" alt="Bookwyrm, a small dragon reading a book" width="300">
-</p>
+## Get started
 
-Bookwyrm helps you keep a local book collection and look for legitimate digital editions. Give it a reading list, compare records from public catalogues, and save an eligible file when you choose. It does not get around paywalls, lending limits, DRM, or sign-in requirements.
+Put books in a plain text file. A blank line separates a title from its author; `Title, Author` also works on one line. A title can stand alone.
+
+```text
+The Bell Jar
+Sylvia Plath
+
+The Secret History, Donna Tartt
+Norwegian Wood, Haruki Murakami
+```
+
+Run the list:
+
+```bash
+bookwyrm run books.txt
+```
+
+Bookwyrm searches its enabled catalogues, ranks editions, downloads eligible EPUB or PDF files, checks each file, and writes `report.csv`. By default, files and the report go to `~/Downloads/Bookwyrm/`.
+
+<img src="logo.png" alt="Bookwyrm logo" width="180">
+
+### CSV lists
+
+CSV files need a `title` column. `author` and `isbn` are optional.
+
+```csv
+title,author
+The Bell Jar,Sylvia Plath
+The Secret History,Donna Tartt
+A title without an author,
+```
+
+### Pick an output folder or format
+
+```bash
+bookwyrm run books.csv --output ./Downloads/Bookwyrm --format epub
+```
+
+The default format preference is EPUB, then PDF. Change it in the configuration file to prefer PDF first.
+
+## What happens during a run
+
+Bookwyrm searches the enabled sources for each title and ranks the results by title, author, and ISBN agreement. A clear, high scoring match can download automatically when the source marks it public domain or open access, states a license, and lists a supported file link. Bookwyrm asks you to choose when eligible editions are close or confidence is lower. If approval is set to `skip`, it records the item for review instead.
+
+Bookwyrm does not treat a catalogue record as permission to download. It does not bypass DRM, paywalls, lending rules, sign-in checks, or other access controls. Unknown or unclear access conditions are reported without downloading.
+
+Downloads run concurrently, retry temporary failures, and are checked as EPUB/PDF files before they are saved. SHA-256 hashes catch identical files. The database keeps run state and acquisition history so a failed run can be resumed:
+
+```bash
+bookwyrm run books.txt --resume
+bookwyrm status
+```
+
+Resume is the default. Use `--fresh` to search and process every input again. Each run writes a new `report.csv` in the output directory with a row for every book and its status, reason, source, path, checksum, size, speed when available, and attempts.
 
 ## Install
 
-Python 3.12+ and [uv](https://docs.astral.sh/uv/) are required.
+Requires Python 3.12 or newer.
 
-```sh
-uv sync --extra dev
-uv run bookwyrm --help
+```bash
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install .
 ```
 
-The SQLite database defaults to `~/.local/share/bookwyrm/library.sqlite3`; acquired books default to `~/Books/Bookwyrm`. Environment variables `BOOKWYRM_DATABASE`, `BOOKWYRM_LIBRARY`, and `BOOKWYRM_CONFIG` override these paths.
+For development and checks:
 
-## Workflow
-
-Import titles, discover catalogue candidates, inspect their provenance and access class, then explicitly approve an eligible acquisition:
-
-```sh
-bookwyrm add reading-list.csv
-bookwyrm library
-bookwyrm discover "Frankenstein" --author "Mary Shelley"
-bookwyrm download EDITION_ID --format epub --approve
-bookwyrm verify
-bookwyrm search "Mary Shelley"
-bookwyrm export collection.csv
+```bash
+python -m pip install '.[dev]'
+pytest
+ruff check .
+mypy src/bookwyrm
 ```
 
-The `download` command requires `--approve`, an explicit license/public-domain provenance, a listed file format, and HTTPS from a configured host. Unknown, commercial, or lending records are refused. Downloads have a size cap, manually validated redirects, safe filenames, SHA-256 records, format checks, atomic no-overwrite placement, and bounded retries. Gutenberg public-domain status is territory dependent; users must check the source terms for their location.
+## Sources and limits
 
-## Input files
+The current adapters search Open Library, Project Gutenberg via Gutendex, Internet Archive, Crossref, the Directory of Open Access Books, and Standard Ebooks. Catalog search and file retrieval are separate: records from Open Library, Internet Archive, and Crossref do not imply a right to download a file. Gutenberg and Standard Ebooks provide supported direct download links for eligible records. DOAB may list a licensed publisher file, but the publisher host must be explicitly allowed in configuration before Bookwyrm can retrieve it.
 
-- **CSV:** `title,author,isbn,language,preferred_format,publication_year,notes` (also accepts `publisher,edition,series,description,subjects`).
-- **JSON:** a single object, an array of objects, or `{"books": [...]}`; JSON arrays are streamed.
-- **Text:** one `title, author` per line.
-
-Titles are retained as entered. Whitespace and punctuation are normalized for duplicate detection and search. ISBN-10/13 shape and checksum are validated. Errors identify their row or item.
-
-## Catalogue adapters
-
-The registry has read-only adapters for Open Library, Gutendex/Project Gutenberg, Internet Archive metadata, Crossref, DOAB, and Standard Ebooks. Search responses are ranked and stored with provider provenance. Candidate metadata fills blank local fields and never overwrites the supplied title or existing values. Open Library, Internet Archive, and Crossref records do not imply download permission. DOAB full-text URLs are kept behind an explicit recognized license and an administrator configured download-host allowlist. Provider behavior is tested with mocked responses; live connectivity depends on the user's network policy.
-
-## Commands
-
-| Command | Purpose |
-| --- | --- |
-| `bookwyrm add FILE` | Stream and add CSV, JSON, or text reading lists |
-| `bookwyrm discover TITLE [--author AUTHOR] [--isbn ISBN]` | Search providers, rank results, and persist edition IDs |
-| `bookwyrm download EDITION_ID --format epub --approve` | Acquire and validate an eligible listed file |
-| `bookwyrm library` / `bookwyrm search QUERY` | List and search the local FTS5/fuzzy collection |
-| `bookwyrm metadata show BOOK_ID` | View metadata observations with source provenance |
-| `bookwyrm metadata extract ACQUISITION_ID` | Extract EPUB/PDF fields and fill blank local fields |
-| `bookwyrm verify` / `bookwyrm status` | Check acquisition integrity and report missing files |
-| `bookwyrm export PATH` / `bookwyrm stats` | Export the collection and show counts |
-| `bookwyrm sources list` / `bookwyrm sources check` | List adapters and make bounded live search checks |
-| `bookwyrm config show` | Show effective non-secret settings |
+Adapter behavior is covered with mocked catalogue responses. Live availability depends on each provider and the current network. Run `bookwyrm sources check` to observe live catalogue responses in your environment; the command reports what it sees and does not guarantee that a direct file is available.
 
 ## Configuration
 
-Optional TOML file at `~/.config/bookwyrm/config.toml`:
+Settings live in `~/.config/bookwyrm/config.toml` by default. Set `BOOKWYRM_CONFIG` to use another file. Environment variables `BOOKWYRM_DATABASE` and `BOOKWYRM_OUTPUT` override the database and output paths.
 
 ```toml
 [bookwyrm]
 database = "~/.local/share/bookwyrm/library.sqlite3"
-library = "~/Books/Bookwyrm"
-request_timeout = 20
-retry_count = 2
-max_download_bytes = 104857600
+output_directory = "~/Downloads/Bookwyrm"
 preferred_formats = ["epub", "pdf"]
 enabled_sources = ["openlibrary", "gutenberg", "internet_archive", "crossref", "doab", "standard_ebooks"]
-allowed_download_hosts = ["www.gutenberg.org", "gutenberg.org", "standardebooks.org", "www.standardebooks.org"]
+approval_mode = "interactive"
 auto_match_threshold = 85
+retry_count = 2
+download_concurrency = 4
+max_download_bytes = 104857600
+allowed_download_hosts = ["www.gutenberg.org", "gutenberg.org", "standardebooks.org", "www.standardebooks.org"]
 ```
 
-The database/library paths and config path can also be set with `BOOKWYRM_DATABASE`, `BOOKWYRM_LIBRARY`, and `BOOKWYRM_CONFIG`. Do not put credentials in this file. There are no credentials required by the current adapters.
+`approval_mode` can be `interactive` or `skip`. Only add a download host after confirming that it is the legitimate file host for the source and permitted for the edition. See [configuration details](docs/configuration.md) and [troubleshooting](docs/troubleshooting.md).
 
-## Development
+## Other commands
 
-```sh
-uv sync --locked --extra dev
-uv run pytest --cov=bookwyrm --cov-report=term-missing
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy src/bookwyrm
-```
+- `bookwyrm status` shows the latest state of each book and whether it can resume.
+- `bookwyrm verify` checks stored files against their saved SHA-256 hashes and file structure.
+- `bookwyrm sources list` lists configured adapters. `bookwyrm sources check` makes live catalogue requests.
+- `bookwyrm config show` prints the effective run settings.
 
-Tests mock HTTP responses and do not require live providers. Start with [architecture](docs/architecture.md), [adding a source](docs/adding_sources.md), [configuration](docs/configuration.md), and [troubleshooting](docs/troubleshooting.md).
-
-## Current limits
-
-Bookwyrm does not have automatic match acceptance, lending integration, DRM handling, remote authentication, download resumption, database migrations for deployed schema changes, configurable request concurrency, or live-provider CI. The schema is created with SQLAlchemy `create_all`; back up the SQLite database before upgrading an installation with an existing database. Providers may rate limit or change their API. This is a functioning CLI and acquisition path, not a claim that every feature in the larger project vision is complete.
+See [how the run works](docs/architecture.md) or [how to add a source](docs/adding_sources.md).

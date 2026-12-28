@@ -1,9 +1,12 @@
+from __future__ import annotations
+
+import sqlite3
 from pathlib import Path
 
+import httpx
 import pymupdf as fitz
 import pytest
 import respx
-from ebooklib import epub as ebook
 from httpx import Response
 from typer.testing import CliRunner
 
@@ -13,7 +16,6 @@ from bookwyrm.database import Library
 from bookwyrm.downloads import DownloadError, DownloadManager, validate_file
 from bookwyrm.ingest import parse_file
 from bookwyrm.matching import rank
-from bookwyrm.metadata import extract_metadata
 from bookwyrm.models import AccessStatus, BookInput, EditionCandidate
 from bookwyrm.sources import (
     DOAB,
@@ -24,51 +26,76 @@ from bookwyrm.sources import (
     SourceRegistry,
     StandardEbooks,
 )
+from bookwyrm.workflow import BatchRunner, write_report
 
 
-def test_csv_ingestion_and_location_error(tmp_path: Path) -> None:
-    file = tmp_path / "books.csv"
-    file.write_text("title,author,isbn\nCafé Society,An Author,9780306406157\n", encoding="utf-8")
-    assert next(parse_file(file)).title == "Café Society"
-    file.write_text("title\n \n", encoding="utf-8")
-    with pytest.raises(ValueError, match="books.csv:2"):
-        list(parse_file(file))
+def pdf_bytes(text: str = "Fixture book") -> bytes:
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text((72, 72), text)
+    payload = document.tobytes()
+    document.close()
+    return payload
 
 
-@pytest.mark.parametrize(
-    ("filename", "contents", "expected"),
-    [
-        ("books.json", '[{"title":"雪国","author":"川端康成"}]', "雪国"),
-        ("books.txt", "The Dispossessed, Ursula Le Guin\n", "The Dispossessed"),
-    ],
-)
-def test_other_ingestion_formats(
-    tmp_path: Path, filename: str, contents: str, expected: str
-) -> None:
-    file = tmp_path / filename
-    file.write_text(contents, encoding="utf-8")
-    assert next(parse_file(file)).title == expected
+def test_plain_text_blocks_and_inline_authors(tmp_path: Path) -> None:
+    path = tmp_path / "books.txt"
+    path.write_text(
+        "The Bell Jar\nSylvia Plath\n\n"
+        "The Secret History, Donna Tartt\n"
+        "Norwegian Wood, Haruki Murakami\n",
+        encoding="utf-8",
+    )
+    books = list(parse_file(path))
+    assert [(book.title, book.author) for book in books] == [
+        ("The Bell Jar", "Sylvia Plath"),
+        ("The Secret History", "Donna Tartt"),
+        ("Norwegian Wood", "Haruki Murakami"),
+    ]
 
 
-def test_streamed_json_wrapped_books_and_malformed_json(tmp_path: Path) -> None:
-    file = tmp_path / "wrapped.json"
-    file.write_text('{"books":[{"title":"Book One"},{"title":"Book Two"}]}', encoding="utf-8")
-    assert [book.title for book in parse_file(file)] == ["Book One", "Book Two"]
-    file.write_text("not json", encoding="utf-8")
-    with pytest.raises(ValueError, match="Could not read"):
-        list(parse_file(file))
+def test_text_title_without_author_and_csv(tmp_path: Path) -> None:
+    path = tmp_path / "books.txt"
+    path.write_text("A title without an author\n", encoding="utf-8")
+    assert list(parse_file(path)) == [BookInput(title="A title without an author")]
+    csv_path = tmp_path / "books.csv"
+    csv_path.write_text(
+        "title,author,isbn\nDune,Frank Herbert,9780441172719\nNo Author,,\n", encoding="utf-8"
+    )
+    assert list(parse_file(csv_path)) == [
+        BookInput(title="Dune", author="Frank Herbert", isbn="9780441172719"),
+        BookInput(title="No Author"),
+    ]
 
 
-def test_isbn_checksums_and_settings_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with pytest.raises(ValueError, match="checksum"):
-        BookInput(title="Wrong ISBN", isbn="9780306406158")
+def test_input_errors_include_path_and_line(tmp_path: Path) -> None:
+    path = tmp_path / "bad.csv"
+    path.write_text("title,author\n,\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="bad.csv:2"):
+        list(parse_file(path))
+    path = tmp_path / "books.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported input format"):
+        list(parse_file(path))
+
+
+def test_settings_overrides_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[bookwyrm]\noutput_directory="./out"\npreferred_formats=["pdf"]\n'
+        'enabled_sources=["gutenberg"]\napproval_mode="skip"\n',
+        encoding="utf-8",
+    )
+    settings = Settings.load(config)
+    assert settings.output_directory == Path("./out").expanduser()
+    assert settings.preferred_formats == ("pdf",)
+    assert settings.enabled_sources == ("gutenberg",)
+    assert settings.approval_mode == "skip"
     monkeypatch.setenv("BOOKWYRM_DATABASE", str(tmp_path / "selected.sqlite"))
-    assert Settings.load().database == tmp_path / "selected.sqlite"
+    assert Settings.load(config).database == tmp_path / "selected.sqlite"
 
 
-def test_library_deduplicates_and_fuzzy_searches(tmp_path: Path) -> None:
+def test_library_deduplicates_requests_and_keeps_distinct_authors(tmp_path: Path) -> None:
     library = Library(tmp_path / "books.sqlite")
     first, inserted = library.add(
         BookInput(title="The Left Hand of Darkness", author="Ursula Le Guin")
@@ -76,131 +103,92 @@ def test_library_deduplicates_and_fuzzy_searches(tmp_path: Path) -> None:
     duplicate, inserted_again = library.add(
         BookInput(title=" the left-hand of darkness ", author="URSULA LE GUIN")
     )
-    assert inserted and not inserted_again
+    other, other_inserted = library.add(BookInput(title="The Left Hand of Darkness"))
+    assert inserted and not inserted_again and other_inserted
     assert first.id == duplicate.id
-    assert library.search("Left Hand Darkness")[0].id == first.id
+    assert first.id != other.id
 
 
-def test_rank_explains_matching_and_conflict() -> None:
-    requested = BookInput(title="Dune", author="Frank Herbert", isbn="9780441172719")
-    candidate = EditionCandidate(
-        source="test",
-        source_id="1",
-        title="Dune",
-        authors=("Frank Herbert",),
-        isbn="9780441172719",
-        access=AccessStatus.UNKNOWN,
+def test_existing_sqlite_book_schema_still_accepts_new_run_state(tmp_path: Path) -> None:
+    database = tmp_path / "legacy.sqlite"
+    connection = sqlite3.connect(database)
+    connection.execute(
+        "CREATE TABLE books ("
+        "id VARCHAR(36) PRIMARY KEY, title VARCHAR(1000) NOT NULL, "
+        "author VARCHAR(500), isbn VARCHAR(20), language VARCHAR(35), year INTEGER, "
+        "publisher VARCHAR(500), description TEXT, subjects JSON NOT NULL, series VARCHAR(500), "
+        "edition_label VARCHAR(300), preferred_format VARCHAR(20), notes TEXT, "
+        "title_key VARCHAR(1000) NOT NULL, author_key VARCHAR(500) NOT NULL)"
     )
-    result = rank(requested, [candidate])[0]
+    connection.commit()
+    connection.close()
+    library = Library(database)
+    book, inserted = library.add(BookInput(title="A saved book"))
+    library.set_run_item("a" * 64, book.title, None, "failed", reason="Try again")
+    assert inserted
+    assert library.get_run_item("a" * 64).reason == "Try again"
+
+
+def test_rank_explains_exact_match() -> None:
+    request = BookInput(title="Dune", author="Frank Herbert", isbn="9780441172719")
+    candidate = EditionCandidate(
+        source="test", source_id="1", title="Dune", authors=("Frank Herbert",),
+        isbn="9780441172719", access=AccessStatus.UNKNOWN,
+    )
+    result = rank(request, [candidate])[0]
     assert result.score == 100
     assert result.confidence == "high"
     assert "strong ISBN agreement" in result.reasons
 
 
-def test_cli_add_list_search_and_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("BOOKWYRM_DATABASE", str(tmp_path / "library.sqlite"))
-    source = tmp_path / "books.csv"
-    source.write_text("title,author\nDune,Frank Herbert\n", encoding="utf-8")
-    runner = CliRunner()
-    assert runner.invoke(app, ["add", str(source)]).exit_code == 0
-    assert "Dune" in runner.invoke(app, ["library"]).output
-    assert "Dune" in runner.invoke(app, ["search", "Frank Herbert"]).output
-    export = tmp_path / "export.csv"
-    assert runner.invoke(app, ["export", str(export)]).exit_code == 0
-    assert "Dune" in export.read_text(encoding="utf-8")
-
-
 @pytest.mark.asyncio
 @respx.mock
-async def test_gutenberg_adapter_is_catalogue_only() -> None:
+async def test_gutenberg_adapter_marks_only_explicit_public_domain() -> None:
     respx.get("https://gutendex.com/books/").mock(
         return_value=Response(
             200,
-            json={
-                "results": [
-                    {
-                        "id": 84,
-                        "title": "Frankenstein",
-                        "authors": [{"name": "Mary Shelley"}],
-                        "copyright": False,
-                        "formats": {
-                            "application/epub+zip": "https://www.gutenberg.org/files/84/84-0.epub"
-                        },
-                    }
-                ]
-            },
+            json={"results": [{
+                "id": 84,
+                "title": "Frankenstein",
+                "authors": [{"name": "Mary Shelley"}],
+                "copyright": False,
+                "formats": {"application/epub+zip": "https://www.gutenberg.org/files/84/84.epub"},
+            }]},
         )
     )
     candidates = await Gutenberg().search(BookInput(title="Frankenstein"))
     assert candidates[0].access is AccessStatus.PUBLIC_DOMAIN
     assert candidates[0].formats == ("epub",)
-    assert candidates[0].source_id == "84"
-    assert candidates[0].download_links["epub"] == "https://www.gutenberg.org/files/84/84-0.epub"
+    assert candidates[0].download_links["epub"].endswith("84.epub")
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_openlibrary_does_not_treat_scan_as_download_permission() -> None:
+async def test_catalogue_adapters_keep_unclear_access_restricted() -> None:
     respx.get("https://openlibrary.org/search.json").mock(
-        return_value=Response(
-            200,
-            json={
-                "docs": [
-                    {
-                        "key": "/works/OL1W",
-                        "title": "Dune",
-                        "author_name": ["Frank Herbert"],
-                        "public_scan_b": True,
-                        "ebook_access": "borrowable",
-                    }
-                ]
-            },
-        )
+        return_value=Response(200, json={"docs": [{
+            "key": "/works/OL1W", "title": "Dune", "author_name": ["Frank Herbert"],
+            "public_scan_b": True, "ebook_access": "borrowable",
+        }]}),
     )
-    result = await OpenLibrary().search(BookInput(title="Dune"))
-    assert result[0].access is AccessStatus.LENDING
-    assert not result[0].download_links
+    openlibrary = await OpenLibrary().search(BookInput(title="Dune"))
+    assert openlibrary[0].access is AccessStatus.LENDING
+    assert not openlibrary[0].download_links
 
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_internet_archive_and_crossref_keep_unknown_access_unknown() -> None:
     respx.get("https://archive.org/advancedsearch.php").mock(
-        return_value=Response(
-            200,
-            json={
-                "response": {
-                    "docs": [
-                        {
-                            "identifier": "sample-book",
-                            "title": "A Sample Book",
-                            "creator": "A. Writer",
-                            "rights": "Copyrighted",
-                        }
-                    ]
-                }
-            },
-        )
+        return_value=Response(200, json={"response": {"docs": [{
+            "identifier": "sample-book", "title": "Sample", "creator": "A. Writer",
+            "rights": "Copyrighted",
+        }]}}),
     )
     respx.get("https://api.crossref.org/works").mock(
-        return_value=Response(
-            200,
-            json={
-                "message": {
-                    "items": [
-                        {
-                            "DOI": "10.1/test",
-                            "title": ["A Sample Book"],
-                            "author": [{"given": "A.", "family": "Writer"}],
-                            "publisher": "Publisher",
-                            "issued": {"date-parts": [[2020]]},
-                        }
-                    ]
-                }
-            },
-        )
+        return_value=Response(200, json={"message": {"items": [{
+            "DOI": "10.1/test", "title": ["Sample"],
+            "author": [{"given": "A.", "family": "Writer"}],
+            "publisher": "Publisher", "issued": {"date-parts": [[2020]]},
+        }]}}),
     )
-    request = BookInput(title="A Sample Book")
+    request = BookInput(title="Sample")
     archive = await InternetArchive().search(request)
     crossref = await Crossref().search(request)
     assert archive[0].access is AccessStatus.UNKNOWN
@@ -211,39 +199,26 @@ async def test_internet_archive_and_crossref_keep_unknown_access_unknown() -> No
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_standard_ebooks_parses_catalogue_acquisition_link() -> None:
-    xml = b"""<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+async def test_standard_ebooks_and_doab_adapters_keep_license_provenance() -> None:
+    feed = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry>
       <id>https://standardebooks.org/ebooks/example</id><title>Example Book</title>
       <author><name>Example Author</name></author>
       <link rel="http://opds-spec.org/acquisition/open-access" type="application/epub+zip"
       href="https://standardebooks.org/ebooks/example/downloads/example.epub" />
-      </entry></feed>"""
-    respx.get("https://standardebooks.org/opds/all").mock(return_value=Response(200, content=xml))
-    candidates = await StandardEbooks().search(BookInput(title="Example Book"))
-    assert candidates[0].access is AccessStatus.PUBLIC_DOMAIN
-    assert candidates[0].download_links["epub"].endswith("example.epub")
+      </entry></feed>'''
+    respx.get("https://standardebooks.org/opds/all").mock(return_value=Response(200, content=feed))
+    standard = await StandardEbooks().search(BookInput(title="Example Book"))
+    assert standard[0].access is AccessStatus.PUBLIC_DOMAIN
+    assert standard[0].download_links["epub"].endswith("example.epub")
 
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_doab_only_marks_records_oa_with_an_explicit_license() -> None:
     respx.get("https://directory.doabooks.org/api/v2/search/books").mock(
-        return_value=Response(
-            200,
-            json={
-                "content": [
-                    {
-                        "id": "book-1",
-                        "title": "Open Book",
-                        "authors": ["A. Author"],
-                        "license": "https://creativecommons.org/licenses/by/4.0/",
-                        "fullTextUrl": "https://publisher.example/open-book.pdf",
-                        "publicationDate": "2021-05-01",
-                    },
-                    {"id": "book-2", "title": "Unclear Book", "license": ""},
-                ]
-            },
-        )
+        return_value=Response(200, json={"content": [
+            {"id": "book-1", "title": "Open Book", "authors": ["A. Author"],
+             "license": "https://creativecommons.org/licenses/by/4.0/",
+             "fullTextUrl": "https://publisher.example/open-book.pdf",
+             "publicationDate": "2021-05-01"},
+            {"id": "book-2", "title": "Unclear Book", "license": ""},
+        ]}),
     )
     results = await DOAB().search(BookInput(title="Open Book"))
     assert results[0].access is AccessStatus.OPEN_ACCESS
@@ -252,285 +227,300 @@ async def test_doab_only_marks_records_oa_with_an_explicit_license() -> None:
     assert results[1].access is AccessStatus.UNKNOWN
 
 
-def test_source_registry_has_unique_catalogues() -> None:
+def test_source_registry_contains_six_adapters() -> None:
     assert {source.name for source in SourceRegistry().all()} == {
-        "openlibrary",
-        "gutenberg",
-        "internet_archive",
-        "crossref",
-        "doab",
-        "standard_ebooks",
+        "openlibrary", "gutenberg", "internet_archive", "crossref", "doab", "standard_ebooks"
     }
 
 
+@pytest.mark.asyncio
 @respx.mock
-def test_discover_returns_failure_when_all_sources_are_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_batch_workflow_reports_matches_ambiguity_restrictions_duplicates_and_resume(
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.setenv("BOOKWYRM_DATABASE", str(tmp_path / "library.sqlite"))
-    respx.get("https://openlibrary.org/search.json").mock(return_value=Response(503))
-    respx.get("https://gutendex.com/books/").mock(return_value=Response(503))
-    respx.get("https://archive.org/advancedsearch.php").mock(return_value=Response(503))
-    respx.get("https://api.crossref.org/works").mock(return_value=Response(503))
-    respx.get("https://directory.doabooks.org/api/v2/search/books").mock(return_value=Response(503))
-    respx.get("https://standardebooks.org/opds/all").mock(return_value=Response(503))
-    result = CliRunner().invoke(app, ["discover", "Frankenstein"])
-    assert result.exit_code == 1
-    assert "unavailable" in result.output
+    books_file = tmp_path / "books.txt"
+    books_file.write_text(
+        "The Bell Jar, Sylvia Plath\n"
+        "The Secret History, Donna Tartt\n"
+        "Norwegian Wood, Haruki Murakami\n"
+        "The Bell Jar, Sylvia Plath\n",
+        encoding="utf-8",
+    )
+    pdf = pdf_bytes("same valid PDF for duplicate detection")
 
+    def openlibrary_response(request: httpx.Request) -> Response:
+        title = request.url.params["title"]
+        authors = {
+            "The Bell Jar": "Sylvia Plath",
+            "The Secret History": "Donna Tartt",
+            "Norwegian Wood": "Haruki Murakami",
+        }
+        return Response(200, json={"docs": [{
+            "key": f"/works/{title.replace(' ', '')}",
+            "title": title,
+            "author_name": [authors[title]],
+        }]})
 
-@respx.mock
-def test_discover_persists_ranked_candidates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("BOOKWYRM_DATABASE", str(tmp_path / "discovery.sqlite"))
-    respx.get("https://openlibrary.org/search.json").mock(
-        return_value=Response(
-            200,
-            json={
-                "docs": [
-                    {"key": "/works/OL1W", "title": "Frankenstein", "author_name": ["Mary Shelley"]}
-                ]
-            },
+    def gutenberg_response(request: httpx.Request) -> Response:
+        title = request.url.params["search"]
+        if title == "The Bell Jar":
+            rows = [{"id": 1, "title": title, "authors": [{"name": "Sylvia Plath"}],
+                     "copyright": False, "formats": {"application/pdf": "https://www.gutenberg.org/files/1/book.pdf"}}]
+        elif title == "The Secret History":
+            rows = [
+                {"id": 2, "title": title, "authors": [{"name": "Donna Tartt"}],
+                 "copyright": False, "formats": {"application/pdf": "https://www.gutenberg.org/files/2/book.pdf"}},
+                {"id": 3, "title": title, "authors": [{"name": "Donna Tartt"}],
+                 "copyright": False, "formats": {"application/pdf": "https://www.gutenberg.org/files/3/book.pdf"}},
+            ]
+        else:
+            rows = [{"id": 4, "title": title, "authors": [{"name": "Haruki Murakami"}],
+                     "copyright": True, "formats": {"application/pdf": "https://www.gutenberg.org/files/4/book.pdf"}}]
+        return Response(200, json={"results": rows})
+
+    respx.get("https://openlibrary.org/search.json").mock(side_effect=openlibrary_response)
+    respx.get("https://gutendex.com/books/").mock(side_effect=gutenberg_response)
+    for identifier in (1, 2, 3):
+        respx.get(f"https://www.gutenberg.org/files/{identifier}/book.pdf").mock(
+            return_value=Response(200, content=pdf)
         )
+
+    settings = Settings(
+        database=tmp_path / "db.sqlite",
+        output_directory=tmp_path / "custom output",
+        preferred_formats=("pdf",),
+        enabled_sources=("openlibrary", "gutenberg"),
     )
-    respx.get("https://gutendex.com/books/").mock(
-        return_value=Response(
-            200,
-            json={
-                "results": [
-                    {
-                        "id": 84,
-                        "title": "Frankenstein",
-                        "authors": [{"name": "Mary Shelley"}],
-                        "copyright": False,
-                        "formats": {
-                            "application/epub+zip": "https://www.gutenberg.org/files/84.epub"
-                        },
-                    }
-                ]
-            },
-        )
+    library = Library(settings.database)
+    runner = BatchRunner(library, settings)
+    books = list(parse_file(books_file))
+    results = await runner.run(
+        books,
+        choose_match=lambda _book, choices: choices[-1],
     )
-    respx.get("https://archive.org/advancedsearch.php").mock(
-        return_value=Response(200, json={"response": {"docs": []}})
-    )
-    respx.get("https://api.crossref.org/works").mock(
-        return_value=Response(200, json={"message": {"items": []}})
-    )
-    respx.get("https://directory.doabooks.org/api/v2/search/books").mock(
-        return_value=Response(200, json={"content": []})
-    )
-    respx.get("https://standardebooks.org/opds/all").mock(
-        return_value=Response(200, content=b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
-    )
-    result = CliRunner().invoke(app, ["discover", "Frankenstein", "--author", "Mary Shelley"])
-    assert result.exit_code == 0, result.exception
-    book_id = result.output.split("Book ID: ", 1)[1].splitlines()[0]
-    editions = Library(tmp_path / "discovery.sqlite").editions(book_id)
-    assert {edition.source for edition in editions} == {"gutenberg", "openlibrary"}
+    assert [result.title for result in results] == [
+        "The Bell Jar",
+        "The Secret History",
+        "Norwegian Wood",
+        "The Bell Jar",
+    ]
+    by_title = {result.title: result for result in results if result.status != "duplicate_input"}
+    assert by_title["The Bell Jar"].status == "downloaded"
+    assert by_title["The Secret History"].status == "duplicate"
+    assert by_title["Norwegian Wood"].status == "not_eligible"
+    assert sum(result.status == "duplicate_input" for result in results) == 1
+    assert Path(by_title["The Bell Jar"].path).parent == settings.output_directory
+    assert by_title["The Secret History"].sha256 == by_title["The Bell Jar"].sha256
+
+    report = settings.output_directory / "report.csv"
+    write_report(report, results)
+    report_text = report.read_text(encoding="utf-8")
+    assert "Norwegian Wood" in report_text
+    assert "not_eligible" in report_text
+    assert "sha256" in report_text.splitlines()[0]
+
+    resumed = await runner.run(books, choose_match=lambda _book, choices: choices[0], resume=True)
+    assert any(result.status == "already_downloaded" for result in resumed)
+    # Resume skips saved downloads but still checks the book without an eligible result.
+    assert respx.calls.call_count >= 8
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_download_rejects_noneligible_and_unsafe_urls(tmp_path: Path) -> None:
-    library = Library(tmp_path / "deny.sqlite")
-    book, _ = library.add(BookInput(title="Restricted book"))
+async def test_failed_interrupted_download_can_resume(tmp_path: Path) -> None:
+    pdf = pdf_bytes("recovered")
     candidate = EditionCandidate(
-        source="test",
-        source_id="deny",
-        title="Restricted book",
-        formats=("pdf",),
-        download_links={"pdf": "https://evil.example/file.pdf"},
-        access=AccessStatus.LENDING,
-        license="borrow only",
+        source="gutenberg", source_id="recover-1", title="Recover me", authors=("Writer",),
+        formats=("pdf",), download_links={"pdf": "https://www.gutenberg.org/files/recover.pdf"},
+        access=AccessStatus.PUBLIC_DOMAIN, license="Public domain in catalogue",
     )
-    edition = library.save_candidate(book.id, candidate)
-    with pytest.raises(DownloadError, match="not eligible"):
-        await DownloadManager(library, tmp_path / "books").acquire(edition, "pdf", True)
-    permitted = EditionCandidate(
-        source="doab",
-        source_id="licensed",
-        title="Restricted book",
-        formats=("pdf",),
-        download_links={"pdf": "https://publisher.example/file.pdf"},
-        access=AccessStatus.OPEN_ACCESS,
-        license="CC BY 4.0",
+
+    class FixtureSource:
+        name = "gutenberg"
+        timeout = 1.0
+
+        async def search(self, book: BookInput) -> list[EditionCandidate]:
+            assert book.title == "Recover me"
+            return [candidate]
+
+    route = respx.get("https://www.gutenberg.org/files/recover.pdf")
+    class CutOffStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"%PDF-1.7 partial document"
+            raise httpx.ReadError("connection interrupted")
+
+    route.mock(side_effect=[Response(200, stream=CutOffStream()), Response(200, content=pdf)])
+    settings = Settings(
+        database=tmp_path / "recovery.sqlite",
+        output_directory=tmp_path / "files",
+        preferred_formats=("pdf",),
+        enabled_sources=("gutenberg",),
+        retry_count=0,
     )
-    eligible = library.save_candidate(book.id, permitted, 100, "high")
-    with pytest.raises(DownloadError, match="supported catalogue host"):
-        await DownloadManager(library, tmp_path / "books").acquire(eligible, "pdf", True)
-
-
-def test_file_validation_rejects_corrupt_pdf_and_unsupported_type(tmp_path: Path) -> None:
-    file = tmp_path / "bad.pdf"
-    file.write_bytes(b"not a pdf")
-    with pytest.raises(DownloadError, match="Invalid PDF"):
-        validate_file(file, "pdf")
-    with pytest.raises(DownloadError, match="Unsupported format"):
-        validate_file(file, "exe")
-
-
-def test_epub_validation_and_metadata_extraction(tmp_path: Path) -> None:
-    book = ebook.EpubBook()
-    book.set_identifier("urn:isbn:9780306406157")
-    book.set_title("EPUB fixture")
-    book.set_language("en")
-    book.add_author("Fixture Author")
-    chapter = ebook.EpubHtml(title="Chapter", file_name="chapter.xhtml", lang="en")
-    chapter.content = b"<h1>Chapter</h1><p>Fixture text.</p>"
-    book.add_item(chapter)
-    book.add_item(ebook.EpubNcx())
-    book.add_item(ebook.EpubNav())
-    book.spine = ["nav", chapter]
-    path = tmp_path / "fixture.epub"
-    ebook.write_epub(str(path), book)
-    validate_file(path, "epub")
-    metadata = extract_metadata(path, "epub")
-    assert metadata.title == "EPUB fixture"
-    assert metadata.authors == ("Fixture Author",)
-    assert metadata.language == "en"
+    library = Library(settings.database)
+    runner = BatchRunner(library, settings, [FixtureSource()])
+    book = BookInput(title="Recover me", author="Writer")
+    first = await runner.run([book])
+    assert first[0].status == "failed"
+    assert first[0].attempts == 1
+    assert list(settings.output_directory.iterdir()) == []
+    second = await runner.run([book], resume=True)
+    assert second[0].status == "downloaded"
+    assert second[0].attempts == 2
+    assert Path(second[0].path).is_file()
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_download_size_limit_cleans_partial_files(tmp_path: Path) -> None:
-    library = Library(tmp_path / "size.sqlite")
-    book, _ = library.add(BookInput(title="Too large"))
-    edition = library.save_candidate(
-        book.id,
-        EditionCandidate(
-            source="gutenberg",
-            source_id="large",
-            title="Too large",
-            formats=("txt",),
-            download_links={"txt": "https://www.gutenberg.org/files/1/large.txt"},
-            access=AccessStatus.PUBLIC_DOMAIN,
-            license="Public domain",
-        ),
+async def test_one_hundred_book_batch_uses_mocked_source_and_deduplicates_concurrently(
+    tmp_path: Path,
+) -> None:
+    list_path = tmp_path / "hundred.txt"
+    list_path.write_text(
+        "".join(f"Fixture Book {index:03}, Fixture Author\n" for index in range(100)),
+        encoding="utf-8",
     )
-    respx.get("https://www.gutenberg.org/files/1/large.txt").mock(
-        return_value=Response(200, content=b"x" * 64)
+    payload = pdf_bytes("identical legal fixture")
+
+    def catalogue(request: httpx.Request) -> Response:
+        title = request.url.params["search"]
+        number = title.rsplit(" ", 1)[-1]
+        return Response(
+            200,
+            json={"results": [{
+                "id": number,
+                "title": title,
+                "authors": [{"name": "Fixture Author"}],
+                "copyright": False,
+                "formats": {
+                    "application/pdf": f"https://www.gutenberg.org/files/{number}/book.pdf"
+                },
+            }]},
+        )
+
+    respx.get("https://gutendex.com/books/").mock(side_effect=catalogue)
+    downloads = respx.route(
+        method="GET", url__regex=r"https://www\.gutenberg\.org/files/\d+/book\.pdf"
     )
-    root = tmp_path / "limited"
-    with pytest.raises(DownloadError, match="size limit"):
-        await DownloadManager(library, root, max_bytes=32).acquire(edition, "txt", True)
-    assert list(root.iterdir()) == []
+    downloads.mock(return_value=Response(200, content=payload))
+    settings = Settings(
+        database=tmp_path / "hundred.sqlite",
+        output_directory=tmp_path / "hundred output",
+        preferred_formats=("pdf",),
+        enabled_sources=("gutenberg",),
+        download_concurrency=8,
+    )
+    library = Library(settings.database)
+    results = await BatchRunner(library, settings).run(list(parse_file(list_path)))
+    assert len(results) == 100
+    assert sum(result.status == "downloaded" for result in results) == 1
+    assert sum(result.status == "duplicate" for result in results) == 99
+    assert len(library.acquisitions()) == 1
+    assert len(list(settings.output_directory.glob("*.pdf"))) == 1
+    assert downloads.call_count == 100
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_download_requires_approval_and_validates_pdf(tmp_path: Path) -> None:
-    library = Library(tmp_path / "books.sqlite")
+async def test_download_retries_transient_responses_and_rejects_unsafe_records(
+    tmp_path: Path,
+) -> None:
+    library = Library(tmp_path / "downloads.sqlite")
     book, _ = library.add(BookInput(title="A Good Book", author="A. Writer"))
     candidate = EditionCandidate(
-        source="gutenberg",
-        source_id="99",
-        title="A Good Book",
-        authors=("A. Writer",),
-        formats=("pdf",),
-        download_links={"pdf": "https://www.gutenberg.org/files/99/book.pdf"},
-        access=AccessStatus.PUBLIC_DOMAIN,
-        license="Project Gutenberg public domain status",
+        source="gutenberg", source_id="99", title="A Good Book", authors=("A. Writer",),
+        formats=("pdf",), download_links={"pdf": "https://www.gutenberg.org/files/99/book.pdf"},
+        access=AccessStatus.PUBLIC_DOMAIN, license="Project Gutenberg public domain status",
     )
     edition = library.save_candidate(book.id, candidate, 100, "high", ["title agreement"])
-    storage = tmp_path / "library"
-    storage.mkdir()
-    occupied = storage / "A._Writer_-_A_Good_Book.pdf"
-    occupied.write_bytes(b"keep user file")
-    manager = DownloadManager(library, storage)
-    with pytest.raises(DownloadError, match="Explicit approval"):
-        await manager.acquire(edition, "pdf")
-    pdf = fitz.open()
-    page = pdf.new_page()
-    page.insert_text((72, 72), "A lawful test fixture")
-    payload = pdf.tobytes()
-    pdf.close()
-    respx.get("https://www.gutenberg.org/files/99/book.pdf").mock(
-        return_value=Response(200, content=payload, headers={"content-type": "application/pdf"})
+    route = respx.get("https://www.gutenberg.org/files/99/book.pdf")
+    route.mock(side_effect=[Response(503), Response(200, content=pdf_bytes())])
+    acquisition = await DownloadManager(library, tmp_path / "library", retries=1).acquire(
+        edition, "pdf", approved=True
     )
-    acquired = await manager.acquire(edition, "pdf", approved=True)
-    assert Path(acquired.path).is_file()
-    assert acquired.sha256
-    assert acquired.size_bytes == len(payload)
-    assert occupied.read_bytes() == b"keep user file"
-    assert Path(acquired.path) != occupied
-    Path(acquired.path).unlink()
-    recovered = await manager.acquire(edition, "pdf", approved=True)
-    assert recovered.id == acquired.id
-    assert Path(recovered.path).is_file()
+    assert Path(acquisition.path).is_file()
+    assert acquisition.sha256
+
+    restricted_book, _ = library.add(BookInput(title="Restricted"))
+    restricted = library.save_candidate(
+        restricted_book.id,
+        EditionCandidate(
+            source="openlibrary", source_id="borrow", title="Restricted", formats=("pdf",),
+            download_links={"pdf": "https://www.gutenberg.org/files/99/book.pdf"},
+            access=AccessStatus.LENDING, license="Borrow only",
+        ),
+        100, "high", [],
+    )
+    with pytest.raises(DownloadError, match="not eligible"):
+        await DownloadManager(library).acquire(restricted, "pdf", approved=True)
+
+    unsafe = library.save_candidate(
+        restricted_book.id,
+        EditionCandidate(
+            source="doab", source_id="unsafe", title="Restricted", formats=("pdf",),
+            download_links={"pdf": "https://evil.example/file.pdf"},
+            access=AccessStatus.OPEN_ACCESS, license="CC BY 4.0",
+        ),
+        100, "high", [],
+    )
+    with pytest.raises(DownloadError, match="supported catalogue host"):
+        await DownloadManager(library, tmp_path / "library").acquire(unsafe, "pdf", approved=True)
+
+
+def test_validation_rejects_corrupt_pdf_and_unsupported_format(tmp_path: Path) -> None:
+    path = tmp_path / "bad.pdf"
+    path.write_bytes(b"not a pdf")
+    with pytest.raises(DownloadError, match="Invalid PDF"):
+        validate_file(path, "pdf")
+    with pytest.raises(DownloadError, match="Unsupported format"):
+        validate_file(path, "exe")
 
 
 @respx.mock
-def test_cli_download_status_verify_metadata_and_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    database = tmp_path / "cli.sqlite"
-    storage = tmp_path / "files"
-    monkeypatch.setenv("BOOKWYRM_DATABASE", str(database))
-    monkeypatch.setenv("BOOKWYRM_LIBRARY", str(storage))
-    library = Library(database)
-    book, _ = library.add(BookInput(title="CLI fixture"))
-    edition = library.save_candidate(
-        book.id,
-        EditionCandidate(
-            source="gutenberg",
-            source_id="cli-1",
-            title="CLI fixture",
-            formats=("pdf",),
-            download_links={"pdf": "https://www.gutenberg.org/files/1/cli.pdf"},
-            access=AccessStatus.PUBLIC_DOMAIN,
-            license="Public domain in source catalogue",
-        ),
+def test_cli_run_is_the_one_command_and_writes_report(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    output = tmp_path / "out path"
+    database = tmp_path / "db.sqlite"
+    config.write_text(
+        "[bookwyrm]\n"
+        f'database = "{database}"\n'
+        f'output_directory = "{output}"\n'
+        'preferred_formats = ["pdf"]\n'
+        'enabled_sources = ["gutenberg"]\n'
+        'approval_mode = "skip"\n',
+        encoding="utf-8",
     )
-    document = fitz.open()
-    document.new_page()
-    document.set_metadata({"title": "CLI fixture", "author": "Fixture Author"})
-    payload = document.tobytes()
-    document.close()
-    respx.get("https://www.gutenberg.org/files/1/cli.pdf").mock(
-        return_value=Response(200, content=payload)
+    list_file = tmp_path / "books.txt"
+    list_file.write_text("Frankenstein, Mary Shelley\n", encoding="utf-8")
+    respx.get("https://gutendex.com/books/").mock(
+        return_value=Response(200, json={"results": [{
+            "id": 84, "title": "Frankenstein", "authors": [{"name": "Mary Shelley"}],
+            "copyright": False,
+            "formats": {"application/pdf": "https://www.gutenberg.org/files/84/book.pdf"},
+        }]}),
     )
+    respx.get("https://www.gutenberg.org/files/84/book.pdf").mock(
+        return_value=Response(200, content=pdf_bytes("Frankenstein"))
+    )
+    result = CliRunner().invoke(app, ["run", str(list_file)], env={"BOOKWYRM_CONFIG": str(config)})
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "downloaded=1" in result.output
+    assert (output / "Frankenstein.pdf").is_file()
+    assert (output / "report.csv").is_file()
+
+
+def test_cli_lists_sources_and_resume_status(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'[bookwyrm]\ndatabase = "{tmp_path / "db.sqlite"}"\n', encoding="utf-8"
+    )
+    env = {"BOOKWYRM_CONFIG": str(config)}
     runner = CliRunner()
-    downloaded = runner.invoke(app, ["download", edition.id, "--format", "pdf", "--approve"])
-    assert downloaded.exit_code == 0, downloaded.exception
-    assert "Saved and validated" in downloaded.output
-    assert "present" in runner.invoke(app, ["status"]).output
-    assert "valid" in runner.invoke(app, ["verify"]).output
-    assert "Acquisitions: 1" in runner.invoke(app, ["stats"]).output
-    acquisition = library.acquisitions()[0]
-    extracted = runner.invoke(app, ["metadata", "extract", acquisition.id])
-    assert extracted.exit_code == 0, extracted.exception
-    assert "Fixture Author" in runner.invoke(app, ["search", "Fixture Author"]).output
-    assert "pdf" in runner.invoke(app, ["metadata", "show", book.id]).output
-    assert "gutenberg" in runner.invoke(app, ["sources", "list"]).output
-    assert "Enabled sources" in runner.invoke(app, ["config", "show"]).output
-
-
-def test_extracted_metadata_fills_only_missing_values(tmp_path: Path) -> None:
-    pdf = fitz.open()
-    pdf.new_page()
-    pdf.set_metadata({"title": "Embedded title", "author": "Embedded author", "subject": "History"})
-    path = tmp_path / "sample.pdf"
-    pdf.save(path)
-    pdf.close()
-    extracted = extract_metadata(path, "pdf")
-    library = Library(tmp_path / "metadata.sqlite")
-    book, _ = library.add(BookInput(title="User title"))
-    library.apply_extracted_metadata(
-        book.id,
-        extracted.source,
-        {
-            "author": extracted.authors[0],
-            "description": extracted.description,
-            "title": extracted.title,
-            "identifiers": [],
-            "subjects": [],
-        },
-    )
-    stored = library.get_book(book.id)
-    assert stored is not None
-    assert stored.title == "User title"
-    assert stored.author == "Embedded author"
-    assert stored.description == "History"
-    assert library.metadata_for(book.id)[0].source == "pdf"
+    sources = runner.invoke(app, ["sources", "list"], env=env)
+    assert sources.exit_code == 0
+    assert "standard_ebooks" in sources.output
+    status = runner.invoke(app, ["status"], env=env)
+    assert status.exit_code == 0
+    assert "Status" in status.output
+    assert runner.invoke(app, ["--help"]).exit_code == 0
+    assert "run" in runner.invoke(app, ["--help"]).output

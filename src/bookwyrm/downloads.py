@@ -43,7 +43,7 @@ class DownloadManager:
     ) -> None:
         self.library = library
         self.root = (
-            root or Path(os.getenv("BOOKWYRM_LIBRARY", "~/Books/Bookwyrm")).expanduser()
+            root or Path(os.getenv("BOOKWYRM_OUTPUT", "~/Downloads/Bookwyrm")).expanduser()
         ).resolve()
         self.max_bytes = max_bytes
         self.retries = max(0, retries)
@@ -63,12 +63,7 @@ class DownloadManager:
         self.root.mkdir(parents=True, exist_ok=True)
         title_parts = self.library.get_book(edition.book_id)
         title = title_parts.title if title_parts else edition.title
-        author = (
-            title_parts.author
-            if title_parts
-            else (edition.authors[0] if edition.authors else "Unknown author")
-        )
-        stem = _slug(f"{author} - {title}")[:160].strip("._-") or "book"
+        stem = _slug(title)[:160].strip("._-") or "book"
         destination = (self.root / f"{stem}.{fmt}").resolve()
         if destination.parent != self.root:
             raise DownloadError("Unsafe destination path")
@@ -87,7 +82,12 @@ class DownloadManager:
                 return prior
             destination = _place_without_overwrite(temp_path, self.root, stem, edition.id, fmt)
             try:
-                return self.library.record_acquisition(edition.id, destination, digest, size, fmt)
+                acquisition = self.library.record_acquisition(
+                    edition.id, destination, digest, size, fmt
+                )
+                if Path(acquisition.path) != destination:
+                    destination.unlink(missing_ok=True)
+                return acquisition
             except Exception:
                 destination.unlink(missing_ok=True)
                 raise
@@ -195,19 +195,13 @@ def validate_file(path: Path, fmt: str) -> None:
                     raise DownloadError("PDF is encrypted or contains no pages")
         except (fitz.FileDataError, RuntimeError) as exc:
             raise DownloadError(f"Invalid PDF: {exc}") from exc
-    elif fmt in {"txt", "text"}:
-        try:
-            if not path.read_text(encoding="utf-8").strip():
-                raise DownloadError("Text file is empty")
-        except UnicodeDecodeError as exc:
-            raise DownloadError("Text file is not valid UTF-8") from exc
     else:
         raise DownloadError(f"Unsupported format: {fmt}")
 
 
 def _checked_url(url: str, allowed_hosts: set[str] | None = None) -> str:
     parsed = urlparse(url)
-    hosts = allowed_hosts or ALLOWED_DOWNLOAD_HOSTS
+    hosts = ALLOWED_DOWNLOAD_HOSTS if allowed_hosts is None else allowed_hosts
     if parsed.scheme != "https" or parsed.hostname not in hosts:
         raise DownloadError("Download URL must use HTTPS on a supported catalogue host")
     if parsed.username or parsed.password or parsed.port not in (None, 443):

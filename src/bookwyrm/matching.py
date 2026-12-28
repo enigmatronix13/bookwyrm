@@ -26,16 +26,6 @@ def rank(request: BookInput, candidates: list[EditionCandidate]) -> list[Match]:
             (request.isbn, candidate.isbn, 100, "ISBN"),
             (request.title, candidate.title, 40, "title"),
             (request.author, "; ".join(candidate.authors), 25, "author"),
-            (
-                str(request.publication_year) if request.publication_year else None,
-                str(candidate.year) if candidate.year else None,
-                10,
-                "year",
-            ),
-            (request.publisher, candidate.publisher, 10, "publisher"),
-            (request.language, candidate.language, 10, "language"),
-            (request.edition, candidate.edition, 15, "edition"),
-            (request.series, candidate.series, 5, "series"),
         ]
         for left, right, weight, label in fields:
             if not left or not right:
