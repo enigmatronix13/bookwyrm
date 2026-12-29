@@ -31,9 +31,12 @@ def parse_file(path: Path) -> Iterator[BookInput]:
             with path.open(encoding="utf-8") as handle:
                 for line, text in enumerate(handle, start=1):
                     text = text.strip()
-                    if not text:
+                    if not text or text.startswith("#"):
                         continue
-                    title, separator, author = text.partition(",")
+                    if " - " in text:
+                        title, separator, author = text.partition(" - ")
+                    else:
+                        title, separator, author = text.partition(",")
                     yield _parse_row(
                         {"title": title, "author": author if separator else None}, f"{path}:{line}"
                     )

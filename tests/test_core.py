@@ -50,6 +50,15 @@ def test_other_ingestion_formats(
     assert next(parse_file(file)).title == expected
 
 
+def test_text_reading_list_hyphen_and_comments(tmp_path: Path) -> None:
+    file = tmp_path / "books.txt"
+    file.write_text("# list\n\nThe Hobbit - J.R.R. Tolkien\nPride and Prejudice, Jane Austen\n", encoding="utf-8")
+    assert [(book.title, book.author) for book in parse_file(file)] == [
+        ("The Hobbit", "J.R.R. Tolkien"),
+        ("Pride and Prejudice", "Jane Austen"),
+    ]
+
+
 def test_streamed_json_wrapped_books_and_malformed_json(tmp_path: Path) -> None:
     file = tmp_path / "wrapped.json"
     file.write_text('{"books":[{"title":"Book One"},{"title":"Book Two"}]}', encoding="utf-8")

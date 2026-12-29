@@ -19,6 +19,21 @@ The SQLite database defaults to `~/.local/share/bookwyrm/library.sqlite3`; acqui
 
 ## Workflow
 
+For a simple batch discovery workflow, put one `Title - Author` entry per line
+(`Title, Author` is also accepted; blank lines and `#` comments are ignored):
+
+```sh
+bookwyrm run books.txt --output ./ebooks --format epub
+bookwyrm run books.txt --format both
+```
+
+Bookwyrm searches its enabled adapters, shows eligible records, and asks before
+each acquisition. `--sources sources.txt` limits searches to adapter names in a
+one-per-line file. `bookwyrm sources list` reports the full registry, including
+catalogue-only entries and OceanofPDF's user-configured, disabled status. A
+registry entry does not imply that a site has a working adapter or an authorized
+download path.
+
 Import titles, discover catalogue candidates, inspect their provenance and access class, then explicitly approve an eligible acquisition:
 
 ```sh

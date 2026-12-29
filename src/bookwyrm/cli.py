@@ -6,6 +6,7 @@ import asyncio
 import csv
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlparse
 
 import httpx
 import typer
@@ -20,7 +21,7 @@ from .ingest import parse_file
 from .matching import rank
 from .metadata import extract_metadata
 from .models import BookInput, EditionCandidate
-from .sources import Source, SourceRegistry
+from .sources import SOURCE_CATALOG, Source, SourceRegistry
 
 app = typer.Typer(no_args_is_help=True, help="Discover and manage a lawful digital book library.")
 sources_app = typer.Typer(no_args_is_help=True, help="Inspect configured catalogue adapters.")
@@ -30,10 +31,106 @@ app.add_typer(sources_app, name="sources")
 app.add_typer(config_app, name="config")
 app.add_typer(metadata_app, name="metadata")
 console = Console()
+VERSION = "0.1.0"
 
 
 def _library() -> Library:
     return Library(Settings.load().database)
+
+
+@app.command()
+def run(
+    file: Path,
+    sources: Path | None = None,
+    output: Path | None = None,
+    fmt: Annotated[str, typer.Option("--format")] = "both",
+) -> None:
+    """Search a list of books and offer eligible matches for download."""
+    if not file.is_file():
+        raise typer.BadParameter(f"Input file does not exist: {file}")
+    if fmt not in {"epub", "pdf", "both"}:
+        raise typer.BadParameter("--format must be epub, pdf, or both")
+    settings = Settings.load()
+    if output is not None:
+        settings = settings.__class__(**{**settings.__dict__, "library": output.expanduser()})
+    allowed = set(settings.enabled_sources)
+    if sources:
+        if not sources.is_file():
+            raise typer.BadParameter(f"Source file does not exist: {sources}")
+        requested = {
+            line.strip() for line in sources.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        known_names = {source.name for source in SourceRegistry().all()}
+        url_names = {
+            urlparse(url).hostname: key for key, (_, url, _) in SOURCE_CATALOG.items()
+        }
+        selected: set[str] = set()
+        unknown: set[str] = set()
+        for entry in requested:
+            if entry in known_names:
+                selected.add(entry)
+                continue
+            host = urlparse(entry if "://" in entry else f"https://{entry}").hostname
+            source_name = url_names.get(host)
+            if source_name in known_names:
+                selected.add(source_name)
+            else:
+                unknown.add(entry)
+        if unknown:
+            console.print(f"[yellow]No enabled search adapter for:[/yellow] {', '.join(sorted(unknown))}")
+        allowed &= selected
+    items = list(parse_file(file))
+    console.print("[bold cyan]Bookwyrm[/bold cyan] v" + VERSION + " — batch discovery")
+    console.print(f"Enabled adapters: {', '.join(sorted(allowed)) or 'none'}")
+    counts = {"downloaded": 0, "present": 0, "unavailable": 0, "failed": 0}
+    library = _library()
+    for index, request in enumerate(items, 1):
+        console.print(f"\n[bold]{index}/{len(items)} Searching:[/bold] {request.title}")
+        try:
+            if not allowed:
+                counts["unavailable"] += 1
+                console.print("[yellow]No enabled source adapters to search.[/yellow]")
+                continue
+            discover(request.title, request.author, request.isbn, source_names=allowed)
+            book = next((item for item in library.list() if item.title == request.title), None)
+            editions = library.editions(book.id) if book else []
+            choices = [
+                edition for edition in editions
+                if edition.source in allowed
+                and edition.access in {"public_domain", "open_access"}
+                and edition.license
+                and any(key in edition.download_links for key in (("epub", "pdf") if fmt == "both" else (fmt,)))
+            ]
+            if not choices:
+                counts["unavailable"] += 1
+                console.print("[yellow]No eligible downloadable match.[/yellow]")
+                continue
+            edition = choices[0]
+            formats = [key for key in (("epub", "pdf") if fmt == "both" else (fmt,)) if key in edition.download_links]
+            console.print(f"Best eligible match: {edition.title} — {edition.source} ({', '.join(formats)})")
+            if not typer.confirm("Download this match?", default=False):
+                counts["unavailable"] += 1
+                continue
+            manager = DownloadManager(library, settings.library, settings.max_download_bytes,
+                                      settings.retry_count, settings.allowed_download_hosts)
+            for file_format in formats:
+                try:
+                    result = asyncio.run(manager.acquire(edition, file_format, approved=True))
+                    counts["downloaded"] += 1
+                    console.print(f"[green]Saved[/green] {result.path}")
+                except DownloadError as exc:
+                    counts["failed"] += 1
+                    console.print(f"[red]Download failed:[/red] {exc}")
+        except (ValueError, httpx.HTTPError, OSError) as exc:
+            counts["failed"] += 1
+            console.print(f"[red]Book failed:[/red] {exc}")
+        except typer.Exit:
+            counts["failed"] += 1
+            console.print("[red]Book failed:[/red] all selected sources were unavailable")
+    console.print("\n[bold]BOOKWYRM COMPLETE[/bold]")
+    console.print(f"Books requested: {len(items)} | Downloaded: {counts['downloaded']} | Already present: {counts['present']} | No eligible match: {counts['unavailable']} | Failed: {counts['failed']}")
+    console.print(f"Output: {settings.library}")
 
 
 @app.command()
@@ -83,14 +180,22 @@ def library_list() -> None:
 
 
 @app.command()
-def discover(title: str, author: str | None = None, isbn: str | None = None) -> None:
+def discover(
+    title: str,
+    author: str | None = None,
+    isbn: str | None = None,
+    source_names: Annotated[set[str] | None, typer.Option(hidden=True)] = None,
+) -> None:
     """Search enabled public catalogues, rank editions, and persist provenance."""
     request = BookInput(title=title, author=author, isbn=isbn)
     settings = Settings.load()
     library = _library()
     book, _ = library.add(request)
     registry = SourceRegistry(request_timeout=settings.request_timeout)
-    enabled = [source for source in registry.all() if source.name in settings.enabled_sources]
+    selected_sources = set(settings.enabled_sources)
+    if source_names is not None:
+        selected_sources &= source_names
+    enabled = [source for source in registry.all() if source.name in selected_sources]
 
     async def run() -> None:
         async def search_one(
@@ -238,11 +343,13 @@ def stats() -> None:
 
 @sources_app.command("list")
 def sources_list() -> None:
-    """List available read-only source adapters."""
-    table = Table("Source", "Enabled")
+    """List source registry entries, adapter support, and status."""
+    table = Table("Source", "Website", "Status", "Enabled")
     enabled = set(Settings.load().enabled_sources)
-    for source in SourceRegistry(request_timeout=Settings.load().request_timeout).all():
-        table.add_row(source.name, "yes" if source.name in enabled else "no")
+    adapters = {source.name for source in SourceRegistry(request_timeout=Settings.load().request_timeout).all()}
+    for key, (name, url, status) in SOURCE_CATALOG.items():
+        detail = status if key in adapters else status + "; no adapter"
+        table.add_row(name, url, detail, "yes" if key in enabled else "no")
     console.print(table)
 
 

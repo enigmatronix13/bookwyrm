@@ -13,6 +13,40 @@ from .models import AccessStatus, BookInput, EditionCandidate
 
 USER_AGENT = "Bookwyrm/0.1 (open-source digital library; contact: maintainers via repository)"
 
+# Entries without an adapter remain visibly catalogue-only or user-configured.
+SOURCE_CATALOG: dict[str, tuple[str, str, str]] = {
+    "gutenberg": (
+        "Project Gutenberg",
+        "https://www.gutenberg.org/",
+        "download-capable (Gutendex adapter)",
+    ),
+    "standard_ebooks": (
+        "Standard Ebooks",
+        "https://standardebooks.org/",
+        "download-capable (OPDS adapter)",
+    ),
+    "internet_archive": ("Internet Archive", "https://archive.org/", "catalogue; access varies"),
+    "wikisource": ("Wikisource", "https://wikisource.org/", "catalogue-only; adapter unavailable"),
+    "openlibrary": ("Open Library", "https://openlibrary.org/", "catalogue-only; lending restrictions apply"),
+    "doab": ("Directory of Open Access Books", "https://www.doabooks.org/", "catalogue; licensed links only"),
+    "oapen": ("OAPEN", "https://www.oapen.org/", "catalogue-only; adapter unavailable"),
+    "open_textbook_library": (
+        "Open Textbook Library",
+        "https://open.umn.edu/opentextbooks",
+        "catalogue-only; adapter unavailable",
+    ),
+    "open_book_publishers": (
+        "Open Book Publishers",
+        "https://www.openbookpublishers.com/",
+        "catalogue-only; adapter unavailable",
+    ),
+    "oceanofpdf": (
+        "OceanofPDF",
+        "https://oceanofpdf.com/",
+        "user-configured; disabled pending user authorization and rights verification",
+    ),
+}
+
 
 class Source(Protocol):
     name: str
